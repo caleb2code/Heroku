@@ -9,7 +9,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 # --- CONFIGURATION AND SETUP ---
 
 # 1. MongoDB Connection URI (MUST be set as an environment variable)
-MONGO_URI = os.getenv("MONGO_URI")
+MONGO_URI=mongodb+srv://mongodb:mongodb@cluster0.7n935ja.mongodb.net/?retryWrites=true&w=majority
 if not MONGO_URI:
     # Raise an error if the connection string is missing
     print("FATAL: MONGO_URI environment variable is not set.")
