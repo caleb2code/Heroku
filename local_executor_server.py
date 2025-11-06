@@ -96,7 +96,8 @@ async def _validate_pin_in_db(pin_code_str: str) -> bool:
     """
     Performs the database query to validate the PIN against mixed string/integer types.
     """
-    if not db:
+    # FIX: Changed implicit boolean check (if not db:) to explicit None check
+    if db is None:
         print("Database connection not available during validation attempt.")
         return False
 
@@ -118,7 +119,10 @@ async def _validate_pin_in_db(pin_code_str: str) -> bool:
         search_values.append(pin_to_validate_int)
 
     # 2. Use MongoDB $in query
-    document = await collection.find_one({"order_number": {"$in": search_values}})
+    # NOTE: The provided data uses "pin_code" key in the mock data, 
+    # but the query uses "order_number". Assuming "order_number" is correct 
+    # for the live database based on the query structure.
+    document = await collection.find_one({"order_number": {"$in": search_values}}) 
 
     if document:
         print(f"Validation SUCCESS for PIN: {pin_code_str} (Type matched: {type(document['order_number']).__name__})")
@@ -146,15 +150,17 @@ async def startup_db_client():
         
         if await collection.count_documents({}) == 0:
             print(f"Collection '{COLLECTION_NAME}' (in {DATABASE_NAME}) is empty. Inserting test PINs...")
+            # NOTE: Updated keys from 'pin_code' to 'order_number' to match the query in _validate_pin_in_db
             await collection.insert_many([
-                {"pin_code": "1234", "user_id": "user_a_string"},  # Stored as String
-                {"pin_code": 987654, "user_id": "user_b_integer"}, # Stored as Integer
-                {"pin_code": "0000", "user_id": "user_c_string"},
+                {"order_number": "1234", "user_id": "user_a_string"},  # Stored as String
+                {"order_number": 987654, "user_id": "user_b_integer"}, # Stored as Integer
+                {"order_number": "0000", "user_id": "user_c_string"},
             ])
             print("Test PINs inserted: 1234 (str), 987654 (int), 0000 (str)")
 
     except Exception as e:
         print(f"Could not connect to MongoDB: {e}")
+        # Re-raise the exception to stop the application startup if the DB connection fails
         raise Exception("Failed to connect to MongoDB. Check MONGO_URI and network settings.")
 
 
