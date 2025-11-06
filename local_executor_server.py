@@ -1,8 +1,8 @@
 import os
 import asyncio
-import httpx
+import json
 from typing import Dict, Any, List, Union
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
 from pydantic import BaseModel, Field
 from motor.motor_asyncio import AsyncIOMotorClient
 
@@ -19,27 +19,66 @@ if not MONGO_URI:
 DATABASE_NAME = "shopdev24"
 COLLECTION_NAME = "shopify"
 
-# The port used by the local executor server on the client machine
-CLIENT_EXECUTOR_PORT = 8001
-
-# --- STATIC IP OVERRIDE CONFIGURATION ---
-# This dictionary allows the server to force script execution to a specific IP 
-# address, overriding the dynamically learned IP for certain known clients.
-# Format: { 'Client_Browser_IP': 'Target_Executor_IP' }
-STATIC_IP_OVERRIDES = {
-    # If client (browser) connects from 10.0.1.137, force the script execution 
-    # command to go to the executor server running at 10.0.1.138.
-    "10.0.1.137": "10.0.1.138",
-    "10.0.1.57": "10.0.1.138",
-    # Add any other static clients here
-}
+# --- LOCATION-BASED ROUTING: IP Overrides are now obsolete ---
+# The system now uses a unique 'location_id' passed via WebSocket query parameters
+# to match the Keypad frontend to the Executor backend.
 # ----------------------------------------
+
+# --- NEW: WebSocket Connection Manager (Executor Pool) ---
+
+class ExecutorPool:
+    """
+    Manages active WebSocket connections from local client executors, keyed by location_id.
+    
+    The connection is mapped as: { 'location_id': WebSocket_Object }
+    """
+    def __init__(self):
+        # Maps location_id (e.g., 'warehouse-3') to the active WebSocket connection object
+        self.active_connections: Dict[str, WebSocket] = {}
+
+    async def connect(self, websocket: WebSocket, location_id: str):
+        """Adds a new client executor connection using location_id."""
+        await websocket.accept()
+        
+        # Disconnect any existing executor for this location (prevents zombie connections)
+        if location_id in self.active_connections:
+            await self.active_connections[location_id].close(code=1000, reason="New connection superseded previous one.")
+            print(f"Location {location_id}: Closed previous connection.")
+
+        self.active_connections[location_id] = websocket
+        print(f"Executor connected for Location: {location_id}. Total active: {len(self.active_connections)}")
+
+    def disconnect(self, location_id: str):
+        """Removes a client executor connection."""
+        if location_id in self.active_connections:
+            del self.active_connections[location_id]
+            print(f"Executor disconnected for Location: {location_id}. Total active: {len(self.active_connections)}")
+
+    async def send_command(self, location_id: str, action: str, delay: int = 0) -> bool:
+        """Sends a command to the specified client executor using location_id."""
+        websocket = self.active_connections.get(location_id)
+        if websocket is None:
+            print(f"ERROR: No active executor found for Location: {location_id}")
+            return False
+        
+        command = {"action": action, "delay": delay}
+        try:
+            await websocket.send_text(json.dumps(command))
+            print(f"Command '{action}' sent to executor for Location {location_id}")
+            return True
+        except Exception as e:
+            print(f"Error sending command to Location {location_id}: {e}")
+            self.disconnect(location_id) # Assume connection failed and disconnect
+            return False
+
+# Global instance of the connection manager
+executor_pool = ExecutorPool()
 
 # Initialize FastAPI App
 app = FastAPI(
     title="PIN Validation Service (Client Script Execution)",
-    description="Validates PINs and triggers script execution on the client's local server via HTTP.",
-    version="1.6.2" # Version updated with specific static override applied
+    description="Validates PINs and triggers script execution on the client's local server via WebSocket command, using Location IDs for routing.",
+    version="3.0.0" # Updated version for Location ID approach
 )
 
 # Initialize MongoDB Client and Database handle
@@ -60,43 +99,18 @@ class PinRequest(BaseModel):
 
 # --- HELPER FUNCTIONS ---
 
-async def _trigger_client_action(target_url: str, action: str, delay: int = 0):
+async def _trigger_client_action_ws(location_id: str, action: str, delay: int = 0) -> bool:
     """
-    Sends an HTTP POST request to the client's local executor server 
-    to trigger a local script execution (unlock.py or lock.py).
-    
-    Args:
-        target_url: The full HTTP URL of the client's executor endpoint.
-        action: The script action to perform ("unlock" or "lock").
+    Sends a command via WebSocket to the client's local executor listener.
+    Uses location_id for routing.
     """
-    payload = {"action": action, "delay": delay}
-    
-    # Use httpx.AsyncClient for asynchronous HTTP requests
-    async with httpx.AsyncClient(timeout=5.0) as http_client:
-        try:
-            print(f"Triggering client action: {action} on {target_url}")
-            response = await http_client.post(
-                target_url,
-                json=payload
-            )
-            response.raise_for_status() # Raise exception for bad status codes (4xx or 5xx)
-            print(f"Client action '{action}' successful. Response: {response.json()}")
-            return True, response.json()
-        except httpx.HTTPError as e:
-            error_msg = f"HTTP Error communicating with client executor server ({target_url}): {e}"
-            print(f"ERROR: {error_msg}")
-            return False, {"error": error_msg}
-        except Exception as e:
-            error_msg = f"Unexpected Error triggering client action: {e}"
-            print(f"ERROR: {error_msg}")
-            return False, {"error": error_msg}
+    return await executor_pool.send_command(location_id, action, delay)
 
 
 async def _validate_pin_in_db(pin_code_str: str) -> bool:
     """
     Performs the database query to validate the PIN against mixed string/integer types.
     """
-    # FIX: Changed implicit boolean check (if not db:) to explicit None check
     if db is None:
         print("Database connection not available during validation attempt.")
         return False
@@ -119,9 +133,6 @@ async def _validate_pin_in_db(pin_code_str: str) -> bool:
         search_values.append(pin_to_validate_int)
 
     # 2. Use MongoDB $in query
-    # NOTE: The provided data uses "pin_code" key in the mock data, 
-    # but the query uses "order_number". Assuming "order_number" is correct 
-    # for the live database based on the query structure.
     document = await collection.find_one({"order_number": {"$in": search_values}}) 
 
     if document:
@@ -150,7 +161,6 @@ async def startup_db_client():
         
         if await collection.count_documents({}) == 0:
             print(f"Collection '{COLLECTION_NAME}' (in {DATABASE_NAME}) is empty. Inserting test PINs...")
-            # NOTE: Updated keys from 'pin_code' to 'order_number' to match the query in _validate_pin_in_db
             await collection.insert_many([
                 {"order_number": "1234", "user_id": "user_a_string"},  # Stored as String
                 {"order_number": 987654, "user_id": "user_b_integer"}, # Stored as Integer
@@ -173,38 +183,46 @@ async def shutdown_db_client():
         print("MongoDB connection closed.")
 
 
-# --- API ENDPOINTS ---
+# --- NEW: WebSocket Endpoint for Local Client Listener ---
 
-# 1. REST Endpoint (kept for backward compatibility)
-@app.post("/validate_pin", response_model=Dict[str, bool])
-async def validate_pin_rest(request: PinRequest):
+@app.websocket("/ws/client_executor")
+async def client_executor_websocket(
+    websocket: WebSocket, 
+    location_id: str = Query(..., min_length=1, max_length=50, description="Unique identifier for the physical location.")
+):
     """
-    Validates a PIN via a traditional REST POST request.
+    Endpoint for the local client executor to connect and LISTEN for commands, 
+    identified by a unique location_id in the query string.
     """
-    is_valid = await _validate_pin_in_db(request.pin)
-    return {"valid": is_valid}
+    try:
+        await executor_pool.connect(websocket, location_id)
+        
+        # Keep the connection open indefinitely, ignoring incoming messages
+        while True:
+            # We must await receive_text() to detect disconnects
+            await websocket.receive_text() 
+            
+    except WebSocketDisconnect:
+        print(f"Executor client for Location {location_id} disconnected.")
+    except Exception as e:
+        print(f"Unexpected error with executor client for Location {location_id}: {e}")
+    finally:
+        executor_pool.disconnect(location_id)
 
 
 # 2. WebSocket Endpoint (New for the web client)
 @app.websocket("/ws/pin_access")
-async def websocket_endpoint(websocket: WebSocket):
+async def pin_access_websocket(
+    websocket: WebSocket,
+    location_id: str = Query(..., min_length=1, max_length=50, description="Unique identifier for the target physical location.")
+):
     """
-    WebSocket endpoint for real-time PIN validation and script execution control.
+    WebSocket endpoint for real-time PIN validation and script execution control,
+    using the location_id to target the correct local executor.
     """
     await websocket.accept()
     
-    # DYNAMIC IP RESOLUTION: Get the client's IP from the WebSocket connection
-    client_host = websocket.client.host
-    
-    # HYBRID LOGIC: Check for a static override first
-    # If the client_host is found in the STATIC_IP_OVERRIDES map, use the mapped IP (e.g., 10.0.1.138).
-    # Otherwise, use the client_host directly (dynamic behavior).
-    target_host = STATIC_IP_OVERRIDES.get(client_host, client_host)
-    
-    client_executor_url = f"http://{target_host}:{CLIENT_EXECUTOR_PORT}/execute_action"
-    
-    print(f"WebSocket connection established with client: {client_host}.")
-    print(f"Target Executor URL (Hybrid Resolution): {client_executor_url}")
+    print(f"PIN client established for Location: {location_id}")
     
     try:
         while True:
@@ -218,13 +236,13 @@ async def websocket_endpoint(websocket: WebSocket):
             is_valid = await _validate_pin_in_db(pin_code)
 
             if is_valid:
-                # 1. Notify client of success and trigger UNLOCK action on the client's local server
-                success, response_data = await _trigger_client_action(client_executor_url, action="unlock")
+                # Use location_id to trigger UNLOCK command via WebSocket
+                unlock_success = await _trigger_client_action_ws(location_id, action="unlock")
 
-                if success:
-                    await websocket.send_json({"status": "True", "message": "Access Granted. UNLOCK executed."})
+                if unlock_success:
+                    await websocket.send_json({"status": "True", "message": "Access Granted. UNLOCK command sent."})
                 else:
-                    await websocket.send_json({"status": "Error", "message": f"Validation Success, but UNLOCK failed: {response_data.get('error', 'Unknown Error')}"})
+                    await websocket.send_json({"status": "Error", "message": f"Validation Success, but UNLOCK command failed. Executor for Location {location_id} not connected."})
                     continue # Skip lock sequence if unlock failed
 
                 # 2. Server-side countdown and updates
@@ -241,28 +259,29 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_json({
                     "status": "Countdown", 
                     "time": 0,
-                    "message": "Executing lock script on client..."
+                    "message": "Sending lock command to client..."
                 })
 
-                # 3. Trigger LOCK action on the client's local server
-                lock_success, lock_response_data = await _trigger_client_action(client_executor_url, action="lock")
+                # 3. Trigger LOCK command on the client's local server
+                lock_success = await _trigger_client_action_ws(location_id, action="lock")
 
                 # 4. Notify client of final relock status
                 if lock_success:
                     await websocket.send_json({"status": "Relock", "message": "System re-locked. Ready."})
                 else:
-                    await websocket.send_json({"status": "Error", "message": f"Lock action failed: {lock_response_data.get('error', 'Unknown Error')}"})
+                    await websocket.send_json({"status": "Error", "message": f"Lock command failed. Executor for Location {location_id} disconnected."})
 
             else:
                 # Validation Failed
                 await websocket.send_json({"status": "False", "message": "Validation Failed. Try again."})
 
     except WebSocketDisconnect:
-        print(f"WebSocket connection closed by client {client_host}.")
+        print(f"PIN client for Location {location_id} disconnected.")
     except Exception as e:
-        print(f"An error occurred in the WebSocket connection with {client_host}: {e}")
+        print(f"An error occurred in the PIN WebSocket connection for Location {location_id}: {e}")
     finally:
         try:
+            # Clean up the PIN client connection
             await websocket.close()
         except RuntimeError:
             pass
