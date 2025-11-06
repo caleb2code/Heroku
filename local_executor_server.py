@@ -3,6 +3,7 @@ import asyncio
 import json
 from typing import Dict, Any, List, Union
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
+from fastapi.middleware.cors import CORSMiddleware # <-- NEW IMPORT
 from pydantic import BaseModel, Field
 from motor.motor_asyncio import AsyncIOMotorClient
 
@@ -80,6 +81,21 @@ app = FastAPI(
     description="Validates PINs and triggers script execution on the client's local server via WebSocket command, using Location IDs for routing.",
     version="3.0.0" # Updated version for Location ID approach
 )
+
+# --- NEW: CORS Configuration ---
+# Add CORS middleware to allow the WebSocket handshake from any origin.
+# This is necessary because the frontend (client) is running on a different domain/port 
+# than the Heroku server. Allowing all is simple for development/Canvas.
+origins = ["*"] # Allow all origins for simplicity
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"], # Allow all methods
+    allow_headers=["*"], # Allow all headers
+)
+# -----------------------------
 
 # Initialize MongoDB Client and Database handle
 client: AsyncIOMotorClient = None
