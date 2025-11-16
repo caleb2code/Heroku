@@ -16,8 +16,8 @@ if not MONGO_URI:
     exit(1)
 
 # Database and Collection names
-DATABASE_NAME = "shopdev24"
-COLLECTION_NAME = "shopify"
+DATABASE_NAME = "shopify_keypad_prod"
+COLLECTION_NAME = "keypad_order_number"
 
 # Initialize FastAPI App
 app = FastAPI(
